@@ -43,7 +43,7 @@ const config = {
   port: parsePositiveInt(process.env.PORT, 3000),
   databaseUrl:
     process.env.DATABASE_URL ||
-    'postgres://warehouse:warehouse@localhost:5432/warehouse_engine',
+    'postgres://warehouse:warehouse@127.0.0.1:5432/warehouse_engine',
   pgPoolMax: parsePositiveInt(process.env.PGPOOL_MAX, 30),
   relayPollIntervalMs: parsePositiveInt(process.env.RELAY_POLL_INTERVAL_MS, 25),
   sseHeartbeatIntervalMs: parsePositiveInt(
