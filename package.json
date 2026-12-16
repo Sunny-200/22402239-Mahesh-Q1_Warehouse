@@ -1,0 +1,21 @@
+{
+  "name": "resilient-warehouse-material-flow-engine",
+  "version": "1.0.0",
+  "description": "Resilient, concurrency-safe Warehouse Material Flow Engine with idempotency, immutable ledger, and SSE updates.",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/server.js",
+    "migrate": "node src/migrate.js",
+    "test:unit": "node --test test/unit.test.js",
+    "test:integration": "node --test test/integration.test.js",
+    "test": "node --test test/unit.test.js test/integration.test.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "pg": "^8.13.1"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
