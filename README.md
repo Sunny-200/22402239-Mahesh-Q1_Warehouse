@@ -79,6 +79,8 @@ docker compose down
 | `PORT` | `3000` | HTTP server listen port |
 | `DATABASE_URL` | `postgres://warehouse:warehouse@127.0.0.1:5432/warehouse_engine` | PostgreSQL connection string (`127.0.0.1` avoids Windows IPv6 `::1` resolution mismatches) |
 | `PGPOOL_MAX` | `30` | Maximum `pg.Pool` connections |
+| `PG_LOCK_TIMEOUT_MS` | `5000` | PostgreSQL row/relation lock acquisition timeout (ms) |
+| `PG_STATEMENT_TIMEOUT_MS` | `10000` | PostgreSQL statement execution timeout (ms) |
 | `RELAY_POLL_INTERVAL_MS` | `25` | Outbox relay polling interval (ms) |
 | `SSE_HEARTBEAT_INTERVAL_MS` | `15000` | SSE `: heartbeat` comment interval (ms) |
 
@@ -178,6 +180,8 @@ Invoke-RestMethod http://localhost:3000/transactions/A-12
 
 ## Automated Tests & Benchmarks
 
+> **Database Warning:** `npm run test:integration` truncates `outbox_events`, `inventory_transactions`, `idempotency_records`, and `inventory` before each test. Never run it against a database whose data you need to keep.
+
 ```bash
 # Unit tests (no database required): validation, RFC 3339 UTC normalization, SHA-256 fingerprinting, safe BIGINT bounds
 npm run test:unit
@@ -196,16 +200,17 @@ npm test
   - Rejection of invalid quantities (`0`, negative, float, string, boolean, `> Number.MAX_SAFE_INTEGER`), unknown fields (`order_id` on `RECEIVE`), and invalid dates (`2026-02-30`).
   - SHA-256 canonical fingerprinting ignores `client_ts` while detecting semantic mutations.
   - Safe PostgreSQL `BIGINT` string parsing (`parseDbSafeInt`).
-- **`test/integration.test.js` (9 tests):**
+- **`test/integration.test.js` (10 tests):**
   - Full Sample Messy Transaction Stream (`TXN-101`..`TXN-105`), including duplicate retry and simultaneous Pick `8` vs Pick `5` against `10` units.
   - 10-way concurrent duplicate `transaction_id` race -> executes once, identical `201` responses, 1 ledger row, 1 outbox row.
   - Idempotency key reuse with changed payload -> `409 IDEMPOTENCY_KEY_REUSED`, state untouched.
   - Batch isolation conflict (`409 BIN_BATCH_CONFLICT`), emptying bin (`DELETE` row at `0`), delayed offline pick rejection (`409 INSUFFICIENT_STOCK`), and batch reuse once empty.
-  - Atomic `MOVE`: simulated pre-commit crash rollback (`beforeCommitHook`) + safe retry, 20 opposing simultaneous `A-12 <-> B-05` moves with zero deadlocks, and `422 SAME_BIN_MOVE`.
+  - Atomic `MOVE`: simulated pre-commit crash rollback (`beforeCommitHook`) verifying zero ledger/idempotency/outbox rows + safe retry, 20 opposing simultaneous `A-12 <-> B-05` moves with zero deadlocks, and `422 SAME_BIN_MOVE`.
   - Database trigger enforcement rejecting `UPDATE` and `DELETE` on `inventory_transactions`.
-  - SSE real-time push `< 1s`, zero events for rejections, and ordered gapless `Last-Event-ID` replay.
-  - 50-worker concurrency benchmark (100 mixed read/write operations) asserting mutation `p95 < 100 ms` and read `p95 < 50 ms`.
+  - SSE real-time push `< 1s`, zero events for rejections or rolled-back transactions, and ordered gapless `Last-Event-ID` replay.
+  - 50-worker concurrency benchmark (200 mixed read/write operations across `A-12` and `B-05`) reporting throughput and asserting mutation `p95 < 100 ms` and read `p95 < 50 ms`.
   - Express body-parser mapping (`413 PAYLOAD_TOO_LARGE` and `400 VALIDATION_ERROR` on malformed JSON).
+  - Structural `400 VALIDATION_ERROR` leaves zero ledger/idempotency rows, `BIN_BATCH_CONFLICT` on `PICK` and `MOVE` destination, and all required fields in `GET /transactions/{bin}`.
 
 ---
 

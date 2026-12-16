@@ -4,10 +4,12 @@
 
 ## Logging conventions
 
-- The prompts below are transcribed from the visible OpenCode conversation history. No prompt text has been invented or reconstructed.
-- Per-message timestamps are not available in the conversation; the session date is **2026-12-16**.
+- **Prompts recorded:** 20 candidate-authored prompts from three session blocks: initial OpenCode session (Prompts 1–5), parallel Antigravity session (Prompts 6–14), and OpenCode follow-up review session (Prompts 15–20).
+- The prompts below are transcribed from the visible conversation histories; no prompt text has been invented or reconstructed.
+- The session date is **2026-12-16**. Per-message timestamps are unavailable for OpenCode prompts; Antigravity session timestamps are recorded where supplied.
 - Application/harness notices (for example, Plan-mode activation/deactivation notices and tool-result wrappers) are not candidate prompts and are excluded from the prompt text below.
 - Prompt 4 was the first Stage 1 attempt and was blocked because the session was still in Plan mode. Prompt 5 is the same Stage 1 prompt reissued after leaving Plan mode; it is recorded as a separate chronological entry.
+- Because two AI sessions ran in parallel and OpenCode per-message timestamps were not exposed, prompts are grouped by session in the order logged. Prompts within each session are chronological. Prompts 15–20 are the follow-up OpenCode prompts that were missing from the earlier revision of this file.
 
 ---
 
@@ -849,6 +851,101 @@ check is the code is clean and understandable to anyone who observes it or clear
 
 ---
 
-## Unavailable historical prompts
+## Prompt 15
 
-All candidate-authored prompts available in the visible OpenCode conversation history (Prompts 1–5) and this Antigravity session (Prompts 6–14) are recorded above. Any intermediate review prompts run separately in OpenCode between Prompt 5 and Prompt 12 are not visible in this session and should be appended manually if needed. Prompt 4 is retained as the failed/blocked Stage 1 attempt rather than being omitted.
+- **Prompt number:** 15
+- **Date:** 2026-12-16 (OpenCode follow-up session; per-message timestamp unavailable)
+- **Purpose:** Pause work and review the candidate's parallel implementation code before continuing, with the possibility that it may be merged.
+- **Exact prompt text:**
+
+```text
+before anything doing please check the code i am parallely writing code also again it may gets merged
+```
+
+---
+
+## Prompt 16
+
+- **Prompt number:** 16
+- **Date:** 2026-12-16 (OpenCode follow-up session; per-message timestamp unavailable)
+- **Purpose:** Request verification of the parallel implementation code against the project architecture and alignment.
+- **Exact prompt text:**
+
+```text
+verify the codes i am writing can you check and verify with the project alignment correctly
+```
+
+---
+
+## Prompt 17
+
+- **Prompt number:** 17
+- **Date:** 2026-12-16 (OpenCode follow-up session; per-message timestamp unavailable)
+- **Purpose:** Instruct the assistant not to write directly to project files until the candidate verifies the work.
+- **Exact prompt text:**
+
+```text
+and also don't write directly to the project files let me verify that after that only you can
+```
+
+---
+
+## Prompt 18
+
+- **Prompt number:** 18
+- **Date:** 2026-12-16 (OpenCode follow-up session; per-message timestamp unavailable)
+- **Purpose:** Request a detailed verification of all project files and the code within them after the parallel work was present.
+- **Exact prompt text:**
+
+```text
+verify the project files once all files and also the code in it in a detailled way
+```
+
+---
+
+## Prompt 19
+
+- **Prompt number:** 19
+- **Date:** 2026-12-16 (OpenCode follow-up session; per-message timestamp unavailable)
+- **Purpose:** Request re-verification of the full project against the PRD PDF, including anything that must be updated or implemented to satisfy the PRD.
+- **Exact prompt text:**
+
+```text
+now verify again the full project files according to the project prd which is pdf also in the project go through it in a detailled way and check is there anything i need to update or implement according to the PRD
+```
+
+---
+
+## Prompt 20
+
+- **Prompt number:** 20
+- **Date:** 2026-12-16 (OpenCode follow-up session; per-message timestamp unavailable)
+- **Purpose:** Request a cleaned update to `PROMPTS.md` only, preserving all existing entries and adding the missing/nice-to-have prompts.
+- **Exact prompt text:**
+
+```text
+you just update the prompts.md don't remove existed ones  in a cleaned manner and also add the necessary extra prompts which would be good
+```
+
+---
+
+## Prompt 21
+
+- **Prompt number:** 21
+- **Date:** 2026-12-16T14:59:56+05:30 (Antigravity session)
+- **Purpose:** Evaluate OpenCode's verification & PRD compliance reports and apply only genuinely beneficial improvements (PostgreSQL timeouts, stronger rollback/validation/conflict tests, sustained burst benchmark, and doc updates).
+- **Exact prompt text:**
+
+```text
+[Shared OpenCode's Detailed Project Verification Report and PRD Compliance Verification output]
+
+this is opencode responce once check your implemenation with this if it is a good only accept it
+```
+
+---
+
+## Prompt availability and chronology
+
+All candidate-authored prompts available in the recorded histories for this project are listed above: Prompts 1–5 from the initial OpenCode session, Prompts 6–14 and 21 from the parallel Antigravity session, and Prompts 15–20 from the OpenCode follow-up session. No prompt text has been reconstructed or invented. Prompt 4 is retained as the failed/blocked Stage 1 attempt rather than being omitted.
+
+The two AI sessions ran in parallel, and exact per-message timestamps for the OpenCode prompts were not exposed. Session blocks are therefore preserved in the order recorded, with chronological order maintained within each session; Prompts 15–21 are appended after the existing entries rather than renumbering or rewriting earlier entries.
