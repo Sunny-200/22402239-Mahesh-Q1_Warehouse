@@ -430,13 +430,17 @@ test('Atomic Move rolls back cleanly on simulated pre-commit crash and handles o
     /Simulated crash/
   );
 
-  // Neither bin, ledger, idempotency, nor outbox should have changed
+  // Neither bin, ledger, idempotency, outbox, nor SSE stream should have changed
   assert.equal((await httpJson('GET', '/inventory/A-12')).body.quantity, 100);
   assert.equal((await httpJson('GET', '/inventory/B-05')).body.quantity, 100);
-  const crashedOutbox = await pool.query(
-    "SELECT COUNT(*)::int AS cnt FROM outbox_events WHERE transaction_id = 'MV-CRASH-1'"
-  );
-  assert.equal(crashedOutbox.rows[0].cnt, 0);
+  const crashChecks = await Promise.all([
+    pool.query("SELECT COUNT(*)::int AS cnt FROM outbox_events WHERE transaction_id = 'MV-CRASH-1'"),
+    pool.query("SELECT COUNT(*)::int AS cnt FROM inventory_transactions WHERE transaction_id = 'MV-CRASH-1'"),
+    pool.query("SELECT COUNT(*)::int AS cnt FROM idempotency_records WHERE transaction_id = 'MV-CRASH-1'")
+  ]);
+  assert.equal(crashChecks[0].rows[0].cnt, 0);
+  assert.equal(crashChecks[1].rows[0].cnt, 0);
+  assert.equal(crashChecks[2].rows[0].cnt, 0);
 
   // Retry of MV-CRASH-1 succeeds cleanly
   const retryAfterCrash = await httpJson('POST', '/inventory/move', {
@@ -563,6 +567,27 @@ test('SSE pushes accepted updates under 1 second, ignores rejections, and replay
   });
   assert.equal(rejected.status, 409);
 
+  // Rolled-back pre-commit failure must NOT emit an SSE event either
+  const sseRollbackInput = validateMutationPayload('MOVE', {
+    transaction_id: 'SSE-ROLLBACK-1',
+    from_bin: 'A-12',
+    to_bin: 'B-05',
+    product_id: 'CAP-100',
+    batch_id: 'BATCH-001',
+    quantity: 5,
+    operator_id: 'OP-2'
+  });
+  await assert.rejects(
+    () =>
+      moveInventory(sseRollbackInput, {
+        pool,
+        beforeCommitHook: async () => {
+          throw new Error('Simulated SSE rollback crash');
+        }
+      }),
+    /Simulated SSE rollback crash/
+  );
+
   await new Promise((r) => setTimeout(r, 120));
   assert.equal(client.events.length, 1);
   client.close();
@@ -614,29 +639,39 @@ test('SSE pushes accepted updates under 1 second, ignores rejections, and replay
   reconnected.close();
 });
 
-test('50-operator concurrency and latency benchmark (mutations p95 <100ms, reads p95 <50ms)', async () => {
+test('50-operator concurrency, throughput, and latency benchmark (mutations p95 <100ms, reads p95 <50ms)', async () => {
   await httpJson('POST', '/inventory/receive', {
-    transaction_id: 'BENCH-SEED',
+    transaction_id: 'BENCH-SEED-A',
     bin: 'A-12',
     product_id: 'CAP-100',
     batch_id: 'BATCH-001',
-    quantity: 1000,
+    quantity: 2000,
+    operator_id: 'OP-0'
+  });
+  await httpJson('POST', '/inventory/receive', {
+    transaction_id: 'BENCH-SEED-B',
+    bin: 'B-05',
+    product_id: 'CAP-100',
+    batch_id: 'BATCH-001',
+    quantity: 2000,
     operator_id: 'OP-0'
   });
 
   const mutationLatencies = [];
   const readLatencies = [];
+  const benchStart = performance.now();
 
-  // 50 concurrent workers: 25 picks of 10 + 25 concurrent snapshot reads, repeated in 2 waves (100 ops)
-  for (let wave = 0; wave < 2; wave++) {
+  // 50 concurrent workers across 4 waves: 100 picks + 100 snapshot reads = 200 operations
+  for (let wave = 0; wave < 4; wave++) {
     const tasks = [];
     for (let i = 0; i < 25; i++) {
+      const targetBin = i % 2 === 0 ? 'A-12' : 'B-05';
       tasks.push(
         (async () => {
           const t0 = performance.now();
           const res = await httpJson('POST', '/inventory/pick', {
             transaction_id: `BENCH-${wave}-${i}`,
-            bin: 'A-12',
+            bin: targetBin,
             product_id: 'CAP-100',
             batch_id: 'BATCH-001',
             quantity: 10,
@@ -649,7 +684,7 @@ test('50-operator concurrency and latency benchmark (mutations p95 <100ms, reads
       tasks.push(
         (async () => {
           const t0 = performance.now();
-          const res = await httpJson('GET', '/inventory/A-12');
+          const res = await httpJson('GET', `/inventory/${targetBin}`);
           readLatencies.push(performance.now() - t0);
           assert.equal(res.status, 200);
         })()
@@ -658,16 +693,111 @@ test('50-operator concurrency and latency benchmark (mutations p95 <100ms, reads
     await Promise.all(tasks);
   }
 
-  const snap = await httpJson('GET', '/inventory/A-12');
-  assert.equal(snap.body.quantity, 500);
+  const totalSec = (performance.now() - benchStart) / 1000;
+  const totalOps = mutationLatencies.length + readLatencies.length;
+  const throughput = totalOps / totalSec;
+
+  const snapA = await httpJson('GET', '/inventory/A-12');
+  const snapB = await httpJson('GET', '/inventory/B-05');
+  assert.equal(snapA.body.quantity + snapB.body.quantity, 3000);
 
   const mutP95 = percentile(mutationLatencies, 95);
   const readP95 = percentile(readLatencies, 95);
   console.log(
-    `Benchmark p95: mutations=${mutP95.toFixed(2)}ms, reads=${readP95.toFixed(2)}ms`
+    `Benchmark: ${totalOps} ops in ${totalSec.toFixed(2)}s (${throughput.toFixed(1)} ops/sec), mutations p95=${mutP95.toFixed(2)}ms, reads p95=${readP95.toFixed(2)}ms`
   );
   assert.ok(mutP95 < 100, `Mutation p95 ${mutP95.toFixed(2)}ms exceeded 100ms`);
   assert.ok(readP95 < 50, `Read p95 ${readP95.toFixed(2)}ms exceeded 50ms`);
+});
+
+test('Structural validation, PICK/MOVE batch conflicts, and full audit ledger fields', async () => {
+  const invalidRes = await httpJson('POST', '/inventory/receive', {
+    transaction_id: 'INVALID-NO-DB-1',
+    bin: 'A-12',
+    product_id: 'CAP-100',
+    batch_id: 'BATCH-001',
+    quantity: -5,
+    operator_id: 'OP-1'
+  });
+  assert.equal(invalidRes.status, 400);
+  assert.equal(invalidRes.body.error, 'VALIDATION_ERROR');
+
+  const invLedger = await pool.query(
+    "SELECT COUNT(*)::int AS cnt FROM inventory_transactions WHERE transaction_id = 'INVALID-NO-DB-1'"
+  );
+  const invIdem = await pool.query(
+    "SELECT COUNT(*)::int AS cnt FROM idempotency_records WHERE transaction_id = 'INVALID-NO-DB-1'"
+  );
+  assert.equal(invLedger.rows[0].cnt, 0);
+  assert.equal(invIdem.rows[0].cnt, 0);
+
+  await httpJson('POST', '/inventory/receive', {
+    transaction_id: 'CONFLICT-SEED-A',
+    bin: 'A-12',
+    product_id: 'CAP-100',
+    batch_id: 'BATCH-001',
+    quantity: 10,
+    operator_id: 'OP-1',
+    client_ts: '2026-11-10T09:00:00+05:30'
+  });
+  await httpJson('POST', '/inventory/receive', {
+    transaction_id: 'CONFLICT-SEED-B',
+    bin: 'B-05',
+    product_id: 'CAP-100',
+    batch_id: 'BATCH-002',
+    quantity: 10,
+    operator_id: 'OP-1'
+  });
+
+  // Batch mismatch on PICK
+  const pickMismatch = await httpJson('POST', '/inventory/pick', {
+    transaction_id: 'CONFLICT-PICK-1',
+    bin: 'A-12',
+    product_id: 'CAP-100',
+    batch_id: 'BATCH-002',
+    quantity: 2,
+    order_id: 'SO-200',
+    operator_id: 'OP-2'
+  });
+  assert.equal(pickMismatch.status, 409);
+  assert.equal(pickMismatch.body.error, 'BIN_BATCH_CONFLICT');
+
+  // Batch mismatch on MOVE destination
+  const moveDstMismatch = await httpJson('POST', '/inventory/move', {
+    transaction_id: 'CONFLICT-MOVE-DST-1',
+    from_bin: 'A-12',
+    to_bin: 'B-05',
+    product_id: 'CAP-100',
+    batch_id: 'BATCH-001',
+    quantity: 2,
+    operator_id: 'OP-3'
+  });
+  assert.equal(moveDstMismatch.status, 409);
+  assert.equal(moveDstMismatch.body.error, 'BIN_BATCH_CONFLICT');
+
+  // Verify full audit ledger fields on GET /transactions/A-12
+  const ledger = await httpJson('GET', '/transactions/A-12');
+  assert.equal(ledger.status, 200);
+  assert.equal(ledger.body.transactions.length, 3);
+  for (const row of ledger.body.transactions) {
+    for (const key of [
+      'transaction_id',
+      'operation',
+      'status',
+      'reason_code',
+      'product_id',
+      'batch_id',
+      'src_bin',
+      'dst_bin',
+      'quantity',
+      'operator_id',
+      'order_id',
+      'client_ts',
+      'ts'
+    ]) {
+      assert.ok(key in row, `Missing ledger field: ${key}`);
+    }
+  }
 });
 
 test('Body-parser error mapping returns 413 for oversized payloads and 400 for malformed JSON', async () => {
