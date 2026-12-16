@@ -19,11 +19,16 @@ let server;
 let baseUrl;
 
 async function resetData() {
+  if (streamHub && streamHub.started) {
+    await streamHub.stop();
+  }
   await pool.query(`
     TRUNCATE TABLE outbox_events, inventory_transactions, idempotency_records, inventory
     RESTART IDENTITY CASCADE
   `);
-  streamHub.lastPublishedSeq = 0;
+  if (streamHub) {
+    await streamHub.start();
+  }
 }
 
 async function httpJson(method, path, body) {
@@ -130,11 +135,14 @@ test.before(async () => {
 });
 
 test.after(async () => {
-  if (server) {
-    await new Promise((resolve) => server.close(resolve));
-  }
   if (streamHub) {
     await streamHub.stop();
+  }
+  if (server) {
+    if (typeof server.closeIdleConnections === 'function') {
+      server.closeIdleConnections();
+    }
+    await new Promise((resolve) => server.close(resolve));
   }
   if (pool) {
     await pool.end();
@@ -660,4 +668,27 @@ test('50-operator concurrency and latency benchmark (mutations p95 <100ms, reads
   );
   assert.ok(mutP95 < 100, `Mutation p95 ${mutP95.toFixed(2)}ms exceeded 100ms`);
   assert.ok(readP95 < 50, `Read p95 ${readP95.toFixed(2)}ms exceeded 50ms`);
+});
+
+test('Body-parser error mapping returns 413 for oversized payloads and 400 for malformed JSON', async () => {
+  const oversized = {
+    transaction_id: 'BIG-1',
+    bin: 'A-12',
+    product_id: 'CAP-100',
+    batch_id: 'BATCH-001',
+    quantity: 1,
+    operator_id: 'O'.repeat(70 * 1024)
+  };
+  const bigRes = await httpJson('POST', '/inventory/receive', oversized);
+  assert.equal(bigRes.status, 413);
+  assert.equal(bigRes.body.error, 'PAYLOAD_TOO_LARGE');
+
+  const malformedRes = await fetch(`${baseUrl}/inventory/receive`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{"transaction_id": "BAD-JSON"'
+  });
+  assert.equal(malformedRes.status, 400);
+  const malformedJson = await malformedRes.json();
+  assert.equal(malformedJson.error, 'VALIDATION_ERROR');
 });
