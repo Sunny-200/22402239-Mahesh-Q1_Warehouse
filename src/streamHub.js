@@ -4,6 +4,9 @@ const config = require('./config');
 const { parseDbSafeInt } = require('./validation');
 
 const RELAY_ADVISORY_LOCK_KEY = 948271001;
+const MAX_SSE_BUFFER_BYTES = 1024 * 1024;
+const MAX_REPLAY_BUFFER_EVENTS = 5000;
+const MAX_CONSECUTIVE_BACKPRESSURE_WRITES = 128;
 
 class InventoryStreamHub {
   constructor(pool, options = {}) {
@@ -194,30 +197,62 @@ class InventoryStreamHub {
     return `id: ${seq}\nevent: ${row.event_type}\ndata: ${JSON.stringify(data)}\n\n`;
   }
 
+  dropSubscriber(sub) {
+    if (sub.closed) return;
+    sub.closed = true;
+    sub.buffer = [];
+    this.subscribers.delete(sub);
+    try {
+      if (!sub.res.destroyed && !sub.res.writableEnded) {
+        sub.res.destroy();
+      }
+    } catch (_) {
+      // Ignore socket close error
+    }
+  }
+
   writeToSubscriber(sub, chunk, seq) {
     if (sub.closed || sub.res.writableEnded || sub.res.destroyed) {
-      this.subscribers.delete(sub);
+      this.dropSubscriber(sub);
       return;
     }
     if (sub.replaying) {
       if (seq !== undefined) {
+        if (sub.buffer.length >= MAX_REPLAY_BUFFER_EVENTS) {
+          this.dropSubscriber(sub);
+          return;
+        }
         sub.buffer.push({ chunk, seq });
       }
       return;
     }
+    if (sub.res.writableLength > MAX_SSE_BUFFER_BYTES) {
+      this.dropSubscriber(sub);
+      return;
+    }
     try {
-      sub.res.write(chunk);
+      const ok = sub.res.write(chunk);
       if (seq !== undefined) {
         sub.lastSentSeq = seq;
       }
+      if (!ok) {
+        sub.backpressureCount += 1;
+        if (
+          sub.backpressureCount > MAX_CONSECUTIVE_BACKPRESSURE_WRITES ||
+          sub.res.writableLength > MAX_SSE_BUFFER_BYTES
+        ) {
+          this.dropSubscriber(sub);
+        }
+      } else {
+        sub.backpressureCount = 0;
+      }
     } catch (_) {
-      sub.closed = true;
-      this.subscribers.delete(sub);
+      this.dropSubscriber(sub);
     }
   }
 
   sendHeartbeats() {
-    for (const sub of this.subscribers) {
+    for (const sub of Array.from(this.subscribers)) {
       this.writeToSubscriber(sub, ': heartbeat\n\n');
     }
   }
@@ -237,6 +272,7 @@ class InventoryStreamHub {
       lastSentSeq: lastEventSeq ?? this.lastPublishedSeq,
       replaying: lastEventSeq !== null,
       buffer: [],
+      backpressureCount: 0,
       closed: false
     };
 
@@ -246,8 +282,13 @@ class InventoryStreamHub {
       this.subscribers.delete(sub);
     };
 
+    const onDrain = () => {
+      sub.backpressureCount = 0;
+    };
+
     req.on('close', cleanup);
     res.on('close', cleanup);
+    res.on('drain', onDrain);
 
     res.write(': connected\n\n');
 
@@ -268,9 +309,20 @@ class InventoryStreamHub {
         if (sub.closed) break;
         const seq = parseDbSafeInt(row.stream_seq, 'stream_seq');
         if (seq > sub.lastSentSeq) {
+          if (sub.res.writableLength > MAX_SSE_BUFFER_BYTES) {
+            this.dropSubscriber(sub);
+            return;
+          }
           try {
-            sub.res.write(this.formatSseEvent(row, seq));
+            const ok = sub.res.write(this.formatSseEvent(row, seq));
             sub.lastSentSeq = seq;
+            if (!ok) {
+              sub.backpressureCount += 1;
+              if (sub.backpressureCount > MAX_CONSECUTIVE_BACKPRESSURE_WRITES) {
+                this.dropSubscriber(sub);
+                return;
+              }
+            }
           } catch (_) {
             cleanup();
             return;

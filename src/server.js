@@ -30,8 +30,11 @@ async function startServer() {
     shuttingDown = true;
     console.log(`Received ${signal}; shutting down gracefully...`);
 
-    await new Promise((resolve) => server.close(resolve));
     await streamHub.stop();
+    if (typeof server.closeIdleConnections === 'function') {
+      server.closeIdleConnections();
+    }
+    await new Promise((resolve) => server.close(resolve));
     await pool.end();
     process.exit(0);
   }

@@ -6,12 +6,16 @@ const { Pool } = require('pg');
 const config = require('./config');
 
 function createPool(databaseUrl = config.databaseUrl, max = config.pgPoolMax) {
-  return new Pool({
+  const createdPool = new Pool({
     connectionString: databaseUrl,
     max,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000
   });
+  createdPool.on('error', (err) => {
+    console.error('Unexpected PostgreSQL pool error on idle client:', err.message);
+  });
+  return createdPool;
 }
 
 const pool = createPool();

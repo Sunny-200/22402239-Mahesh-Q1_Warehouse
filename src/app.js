@@ -149,10 +149,37 @@ function createApp({ pool, streamHub }) {
       });
     }
 
-    if (err instanceof SyntaxError && err.status === 400 && 'body' in err) {
+    if (
+      err.type === 'entity.too.large' ||
+      err.status === 413 ||
+      err.statusCode === 413
+    ) {
+      return res.status(413).json({
+        error: 'PAYLOAD_TOO_LARGE',
+        message: 'Request body exceeds 64kb limit'
+      });
+    }
+
+    if (
+      (err instanceof SyntaxError &&
+        (err.status === 400 || err.statusCode === 400) &&
+        'body' in err) ||
+      err.type === 'entity.parse.failed'
+    ) {
       return res.status(400).json({
         error: 'VALIDATION_ERROR',
         message: 'Malformed JSON request body'
+      });
+    }
+
+    if (
+      err.type === 'encoding.unsupported' ||
+      err.status === 415 ||
+      err.statusCode === 415
+    ) {
+      return res.status(415).json({
+        error: 'UNSUPPORTED_MEDIA_TYPE',
+        message: 'Unsupported request content encoding'
       });
     }
 
