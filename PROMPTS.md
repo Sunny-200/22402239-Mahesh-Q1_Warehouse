@@ -690,6 +690,152 @@ After creating the files:
 
 ---
 
+## Prompt 6
+
+- **Prompt number:** 6
+- **Date:** 2026-12-16T13:40:26+05:30 (Antigravity session, with `Q1 Warehouse Candidate Brief.pdf` attached)
+- **Purpose:** Implement the Warehouse Material Flow Engine according to the candidate brief and existing design docs (`DESIGN.md` and `ASSUMPTIONS.md`).
+- **Exact prompt text:**
+
+```text
+implement this accordingly,this is ai assignment it should be done by opencode with their api keys only but some how make project done correctly? parallel i am doing opencode also
+```
+
+---
+
+## Prompt 7
+
+- **Prompt number:** 7
+- **Date:** 2026-12-16T13:51:17+05:30 (Antigravity session)
+- **Purpose:** Trigger execution/verification of the project and tests.
+- **Exact prompt text:**
+
+```text
+run this once
+```
+
+---
+
+## Prompt 8
+
+- **Prompt number:** 8
+- **Date:** 2026-12-16T13:55:52+05:30 (Antigravity session)
+- **Purpose:** Diagnose `ECONNREFUSED ::1:5432` when running `npm run start`.
+- **Exact prompt text:**
+
+```text
+PS D:\Warehouse_Material_Flow_Engine> npm run start
+
+> resilient-warehouse-material-flow-engine@1.0.0 start
+> node src/server.js
+
+Failed to start server: Error: connect ECONNREFUSED ::1:5432
+    at D:\Warehouse_Material_Flow_Engine\node_modules\pg-pool\index.js:45:11
+    at process.processTicksAndRejections (node:internal/process/task_queues:105:5)
+    at async runMigrations (D:\Warehouse_Material_Flow_Engine\src\db.js:29:18)
+    at async startServer (D:\Warehouse_Material_Flow_Engine\src\server.js:10:3) {
+  errno: -4078,
+  code: 'ECONNREFUSED',
+  syscall: 'connect',
+  address: '::1',
+  port: 5432
+}
+
+what is this error?
+```
+
+---
+
+## Prompt 9
+
+- **Prompt number:** 9
+- **Date:** 2026-12-16T13:57:53+05:30 (Antigravity session)
+- **Purpose:** Direct the database setup to use PostgreSQL via Docker.
+- **Exact prompt text:**
+
+```text
+we will do one thing we will connect pg from docker
+```
+
+---
+
+## Prompt 10
+
+- **Prompt number:** 10
+- **Date:** 2026-12-16T14:04:48+05:30 (Antigravity session)
+- **Purpose:** Report Docker Compose container name conflict error when starting PostgreSQL.
+- **Exact prompt text:**
+
+```text
+PS D:\Warehouse_Material_Flow_Engine> docker compose up -d postgres --wait
+[+] up 4/5
+ ✔ Image postgres:16-alpine                                Pulled                                                                  48.6s
+ ✔ Network warehouse_material_flow_engine_default          Created                                                                  0.8s
+ ✔ Volume warehouse_material_flow_engine_warehouse_pg_data Created                                                                  0.4s
+ - Container warehouse-postgres                            Creating                                                                 0.5s
+ ✘ service:postgres:1                                      Error response from daemon: Conflict. The container name "/warehouse...  0.0s
+Error response from daemon: Conflict. The container name "/warehouse-postgres" is already in use by container "89773e6e5ee726ac5b980624a4df15b31f9797805a0b55302a39f1730e4f84ab". You have to remove (or rename) that container to be able to reuse that name.
+
+What's next:
+    Debug this Compose error with Gordon → docker ai "help me fix this compose error"
+```
+
+---
+
+## Prompt 11
+
+- **Prompt number:** 11
+- **Date:** 2026-12-16T14:22:49+05:30 (Antigravity session)
+- **Purpose:** Check whether database connectivity and tests are working.
+- **Exact prompt text:**
+
+```text
+is it working now?
+```
+
+---
+
+## Prompt 12
+
+- **Prompt number:** 12
+- **Date:** 2026-12-16T14:33:38+05:30 (Antigravity session)
+- **Purpose:** Commit incremental progress to remote Git repository and address the 9-item code/verification review checklist.
+- **Exact prompt text:**
+
+```text
+now we need to commit as the project progresses but i didn't do that can you do it is already conneccted to the remote repo?
+
+
+7. Final Verdict
+Code-to-architecture alignment: good. The core business logic correctly implements the required concurrency, idempotency, atomicity, batch isolation, audit, and SSE designs. No functional logic defect was found in the core paths during static review.
+Project verification status: incomplete.
+Before treating the project as verified and submission-ready:
+1. Fix the shutdown ordering in src/server.js and the test cleanup order.
+2. Add a pg.Pool 'error' handler in src/db.js.
+3. Run npm test with PostgreSQL available and confirm all unit and integration tests pass.
+4. Fix the 413/500 body-parser error mapping.
+5. Add bounded SSE backpressure handling.
+6. Add README.md and DECISIONS.md.
+7. Append all later prompts to PROMPTS.md.
+8. Update stale status statements in DESIGN.md and ASSUMPTIONS.md.
+9. Commit the intentional modifications to docker-compose.yml and test/integration.test.js.
+```
+
+---
+
+## Prompt 13
+
+- **Prompt number:** 13
+- **Date:** 2026-12-16T14:45:37+05:30 (Antigravity session)
+- **Purpose:** Proceed with non-Docker documentation, fixes, and commits while the candidate starts Docker Desktop.
+- **Exact prompt text:**
+
+```text
+i will docker desktop in the mean time do other work before what i kept
+```
+
+---
+
 ## Unavailable historical prompts
 
-All candidate-authored prompts available in the visible OpenCode conversation history for this project are recorded above as Prompts 1–5. No earlier project prompt appears in the available history, so no earlier prompt text is reconstructed or invented. Prompt 4 is retained as the failed/blocked Stage 1 attempt rather than being omitted.
+All candidate-authored prompts available in the visible OpenCode conversation history (Prompts 1–5) and this Antigravity session (Prompts 6–13) are recorded above. Any intermediate review prompts run separately in OpenCode between Prompt 5 and Prompt 12 are not visible in this session and should be appended manually if needed. Prompt 4 is retained as the failed/blocked Stage 1 attempt rather than being omitted.

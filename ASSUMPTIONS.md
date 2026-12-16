@@ -1,6 +1,6 @@
 # Assumptions — The Resilient Warehouse Material Flow Engine
 
-> Status: initial design documentation only. These assumptions guide the planned implementation; no application code or database schema exists yet. Items marked **Unresolved** are open for review and are not silently fixed as final requirements.
+> Status: implemented against these assumptions. Items marked **Unresolved** record the provisional handling used in the current implementation and remain open for review.
 
 ## Implementation Assumptions
 
@@ -31,7 +31,7 @@ The following points are intentionally left open. Each row records the provision
 
 | ID | Unresolved question | Provisional handling for initial implementation |
 |---|---|---|
-| **U-01** | How should additional bins beyond the sample `A-12` and `B-05` be provisioned, given that no bin-creation endpoint is specified? | Seed a sample plant → warehouse → zone hierarchy with `A-12` and `B-05` in a migration/seed step when implementation begins. Additional provisioning is unresolved; no public admin endpoint will be invented without approval. |
+| **U-01** | How should additional bins beyond the sample `A-12` and `B-05` be provisioned, given that no bin-creation endpoint is specified? | Seeded a sample plant → warehouse → zone hierarchy with `A-12` and `B-05` in `migrations/002_seed.sql`. Additional provisioning remains unresolved; no public admin endpoint was added. |
 | **U-02** | Is `order_id` mandatory on `PICK`, or optional as suggested by the sample stream? | Treat `order_id` as an optional non-empty string for PICK only; reject it on other operations as an unknown field. Confirm if it should be mandatory. |
 | **U-03** | Is `client_ts` mandatory or optional on mutations? | Accept it as optional on all mutations; if present it must be valid RFC 3339. The sample stream supplies it, but the brief does not explicitly require it. |
 | **U-04** | Should `GET /stream/inventory` send an initial full-inventory snapshot when a client first connects without `Last-Event-ID`? | Initial connection is live-only; initial state is read through the snapshot endpoint. Reconnects replay committed events after `Last-Event-ID`. Confirm if a snapshot event is needed. |

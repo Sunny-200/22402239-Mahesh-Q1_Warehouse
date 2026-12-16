@@ -1,6 +1,6 @@
 # Design — The Resilient Warehouse Material Flow Engine
 
-> Status: initial design documentation only. No application code, database migrations, or runtime components have been implemented yet.
+> Status: implemented. The core Express API, PostgreSQL schema/migrations, transactional inventory service, outbox relay, SSE stream hub, and unit/integration test suites are present in the repository.
 
 ## A. Problem Overview
 
@@ -100,7 +100,7 @@ No additional business endpoints are planned. Accepted mutations return `201`; b
 
 ## J. Testing Strategy
 
-Testing is planned for implementation; none of these tests exist yet.
+Unit tests (`test/unit.test.js`) and PostgreSQL-backed integration/concurrency/SSE/benchmark tests (`test/integration.test.js`) are implemented for the scenarios below.
 
 - **Concurrent Pick 8 and Pick 5 against 10 units:** seed A-12 with 10; send TXN-104 (8) and TXN-105 (5) concurrently. Assert exactly one `201`, one `409 INSUFFICIENT_STOCK`, final quantity 2 or 5, one accepted and one rejected ledger entry, no negative stock, and one accepted inventory event.
 - **Duplicate transaction retry:** execute the sample TXN-103 Pick 70, retry with the same key and a different `client_ts`; assert the original status/body are replayed and stock, ledger, and events change only once.
