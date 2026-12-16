@@ -183,6 +183,13 @@ function createApp({ pool, streamHub }) {
       });
     }
 
+    if (err.code === '55P03' || err.code === '57014') {
+      return res.status(503).json({
+        error: 'DATABASE_TIMEOUT',
+        message: 'Database lock or statement timeout; safe to retry with the same transaction_id'
+      });
+    }
+
     console.error('Unhandled error:', err);
     return res.status(500).json({
       error: 'INTERNAL_SERVER_ERROR',

@@ -45,6 +45,11 @@ const config = {
     process.env.DATABASE_URL ||
     'postgres://warehouse:warehouse@127.0.0.1:5432/warehouse_engine',
   pgPoolMax: parsePositiveInt(process.env.PGPOOL_MAX, 30),
+  pgLockTimeoutMs: parsePositiveInt(process.env.PG_LOCK_TIMEOUT_MS, 5000),
+  pgStatementTimeoutMs: parsePositiveInt(
+    process.env.PG_STATEMENT_TIMEOUT_MS,
+    10000
+  ),
   relayPollIntervalMs: parsePositiveInt(process.env.RELAY_POLL_INTERVAL_MS, 25),
   sseHeartbeatIntervalMs: parsePositiveInt(
     process.env.SSE_HEARTBEAT_INTERVAL_MS,
