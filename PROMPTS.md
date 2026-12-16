@@ -970,8 +970,22 @@ repo should be public only they will verify all the things please check is there
 
 ---
 
+## Prompt 24
+
+- **Prompt number:** 24
+- **Date:** 2026-12-16T15:14:11+05:30 (Antigravity session)
+- **Purpose:** Save the provided approach draft (`APPROACH.md`) and commit/push the update.
+- **Exact prompt text:**
+
+```text
+add this and commit fast in a detailled way
+[Attached draft text for APPROACH.md]
+```
+
+---
+
 ## Prompt availability and chronology
 
-All candidate-authored prompts available in the recorded histories for this project are listed above: Prompts 1–5 from the initial OpenCode session, Prompts 6–14 and 21–23 from the parallel Antigravity session, and Prompts 15–20 from the OpenCode follow-up session. No prompt text has been reconstructed or invented. Prompt 4 is retained as the failed/blocked Stage 1 attempt rather than being omitted.
+All candidate-authored prompts available in the recorded histories for this project are listed above: Prompts 1–5 from the initial OpenCode session, Prompts 6–14 and 21–24 from the parallel Antigravity session, and Prompts 15–20 from the OpenCode follow-up session. No prompt text has been reconstructed or invented. Prompt 4 is retained as the failed/blocked Stage 1 attempt rather than being omitted.
 
-The two AI sessions ran in parallel, and exact per-message timestamps for the OpenCode prompts were not exposed. Session blocks are therefore preserved in the order recorded, with chronological order maintained within each session; Prompts 15–23 are appended after the existing entries rather than renumbering or rewriting earlier entries.
+The two AI sessions ran in parallel, and exact per-message timestamps for the OpenCode prompts were not exposed. Session blocks are therefore preserved in the order recorded, with chronological order maintained within each session; Prompts 15–24 are appended after the existing entries rather than renumbering or rewriting earlier entries.
