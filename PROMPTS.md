@@ -836,6 +836,19 @@ i will docker desktop in the mean time do other work before what i kept
 
 ---
 
+## Prompt 14
+
+- **Prompt number:** 14
+- **Date:** 2026-12-16T14:55:22+05:30 (Antigravity session)
+- **Purpose:** Review code cleanliness/readability and expand runnable commands/documentation so an evaluator can easily inspect and run the project.
+- **Exact prompt text:**
+
+```text
+check is the code is clean and understandable to anyone who observes it or clear commands for running in a detailled way if not check clearly the reviewer should get impressive
+```
+
+---
+
 ## Unavailable historical prompts
 
-All candidate-authored prompts available in the visible OpenCode conversation history (Prompts 1–5) and this Antigravity session (Prompts 6–13) are recorded above. Any intermediate review prompts run separately in OpenCode between Prompt 5 and Prompt 12 are not visible in this session and should be appended manually if needed. Prompt 4 is retained as the failed/blocked Stage 1 attempt rather than being omitted.
+All candidate-authored prompts available in the visible OpenCode conversation history (Prompts 1–5) and this Antigravity session (Prompts 6–14) are recorded above. Any intermediate review prompts run separately in OpenCode between Prompt 5 and Prompt 12 are not visible in this session and should be appended manually if needed. Prompt 4 is retained as the failed/blocked Stage 1 attempt rather than being omitted.
