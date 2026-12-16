@@ -58,6 +58,12 @@ async function reserveOrReplayIdempotency(client, validated) {
     };
   }
 
+  if (existing.status_code === null) {
+    throw new Error(
+      `Idempotency record incomplete for transaction_id=${validated.transaction_id}`
+    );
+  }
+
   return {
     kind: 'REPLAY',
     statusCode: existing.status_code,
@@ -124,39 +130,8 @@ async function insertOutboxEvent(client, transactionId, payload) {
   );
 }
 
-async function commitRejection(client, validated, { statusCode, reasonCode, message, srcBin, dstBin, extra = {} }) {
-  const { recordedAt } = await insertLedgerRow(client, {
-    transaction_id: validated.transaction_id,
-    operation: validated.operation,
-    status: 'REJECTED',
-    reason_code: reasonCode,
-    product_id: validated.product_id,
-    batch_id: validated.batch_id,
-    src_bin: srcBin,
-    dst_bin: dstBin,
-    quantity: validated.quantity,
-    operator_id: validated.operator_id,
-    order_id: validated.order_id ?? null,
-    client_ts: validated.client_ts
-  });
-
-  const body = {
-    error: reasonCode,
-    message,
-    transaction_id: validated.transaction_id,
-    operation: validated.operation,
-    status: 'REJECTED',
-    ts: recordedAt,
-    ...extra
-  };
-
-  await finalizeIdempotency(client, validated.transaction_id, statusCode, body);
-  await client.query('COMMIT');
-  return { statusCode, body, replayed: false };
-}
-
 /**
- * Execute a mutation inside a single PostgreSQL transaction on one checked-out client.
+ * Execute a unit of work on a single checked-out pg client inside BEGIN/ROLLBACK.
  */
 async function withTransaction(pool, work) {
   const client = await pool.connect();
@@ -164,16 +139,15 @@ async function withTransaction(pool, work) {
   try {
     await client.query('BEGIN');
     inTx = true;
-    const result = await work(client, () => {
+    return await work(client, () => {
       inTx = false;
     });
-    return result;
   } catch (err) {
     if (inTx) {
       try {
         await client.query('ROLLBACK');
       } catch (_) {
-        // Ignore rollback failure so original error surfaces
+        // Preserve original error if rollback fails
       }
     }
     throw err;
@@ -182,7 +156,12 @@ async function withTransaction(pool, work) {
   }
 }
 
-async function receiveInventory(validated, options = {}) {
+/**
+ * Shared transaction lifecycle for RECEIVE, PICK, and MOVE:
+ * reserves idempotency, handles replay/conflicts, and commits either a
+ * deterministic business rejection or an accepted mutation + outbox event.
+ */
+async function runIdempotentMutation(validated, options, handler) {
   const pool = options.pool || defaultPool;
 
   return withTransaction(pool, async (client, markEnded) => {
@@ -190,602 +169,603 @@ async function receiveInventory(validated, options = {}) {
     if (reservation.kind === 'CONFLICT') {
       await client.query('ROLLBACK');
       markEnded();
-      return { statusCode: reservation.statusCode, body: reservation.body, replayed: false };
+      return {
+        statusCode: reservation.statusCode,
+        body: reservation.body,
+        replayed: false
+      };
     }
     if (reservation.kind === 'REPLAY') {
       await client.query('ROLLBACK');
       markEnded();
-      return { statusCode: reservation.statusCode, body: reservation.body, replayed: true };
+      return {
+        statusCode: reservation.statusCode,
+        body: reservation.body,
+        replayed: true
+      };
     }
 
-    const binRes = await client.query(
-      'SELECT id, code FROM bins WHERE code = $1 FOR UPDATE',
-      [validated.bin]
-    );
-
-    if (binRes.rowCount === 0) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 404,
-        reasonCode: 'BIN_NOT_FOUND',
-        message: `Bin '${validated.bin}' does not exist`,
-        srcBin: null,
-        dstBin: validated.bin
+    const reject = async ({
+      statusCode,
+      reasonCode,
+      message,
+      srcBin,
+      dstBin,
+      extra = {}
+    }) => {
+      const { recordedAt } = await insertLedgerRow(client, {
+        transaction_id: validated.transaction_id,
+        operation: validated.operation,
+        status: 'REJECTED',
+        reason_code: reasonCode,
+        product_id: validated.product_id,
+        batch_id: validated.batch_id,
+        src_bin: srcBin,
+        dst_bin: dstBin,
+        quantity: validated.quantity,
+        operator_id: validated.operator_id,
+        order_id: validated.order_id ?? null,
+        client_ts: validated.client_ts
       });
+
+      const body = {
+        error: reasonCode,
+        message,
+        transaction_id: validated.transaction_id,
+        operation: validated.operation,
+        status: 'REJECTED',
+        ts: recordedAt,
+        ...extra
+      };
+
+      await finalizeIdempotency(
+        client,
+        validated.transaction_id,
+        statusCode,
+        body
+      );
+      await client.query('COMMIT');
       markEnded();
-      return res;
-    }
+      return { statusCode, body, replayed: false };
+    };
 
-    const binRow = binRes.rows[0];
-    const invRes = await client.query(
-      'SELECT bin_id, product_id, batch_id, quantity FROM inventory WHERE bin_id = $1 FOR UPDATE',
-      [binRow.id]
+    const accept = async ({ srcBin, dstBin, buildResponse }) => {
+      const { recordedAt } = await insertLedgerRow(client, {
+        transaction_id: validated.transaction_id,
+        operation: validated.operation,
+        status: 'ACCEPTED',
+        reason_code: null,
+        product_id: validated.product_id,
+        batch_id: validated.batch_id,
+        src_bin: srcBin,
+        dst_bin: dstBin,
+        quantity: validated.quantity,
+        operator_id: validated.operator_id,
+        order_id: validated.order_id ?? null,
+        client_ts: validated.client_ts
+      });
+
+      const { body, eventPayload } = buildResponse(recordedAt);
+      await insertOutboxEvent(client, validated.transaction_id, eventPayload);
+      await finalizeIdempotency(client, validated.transaction_id, 201, body);
+
+      if (typeof options.beforeCommitHook === 'function') {
+        await options.beforeCommitHook(client);
+      }
+
+      await client.query('COMMIT');
+      markEnded();
+      return { statusCode: 201, body, replayed: false };
+    };
+
+    return handler({ client, reject, accept });
+  });
+}
+
+async function lockSingleBinAndInventory(client, binCode) {
+  // Lock parent bin row so even empty bins serialize concurrent writers.
+  const binRes = await client.query(
+    'SELECT id, code FROM bins WHERE code = $1 FOR UPDATE',
+    [binCode]
+  );
+  if (binRes.rowCount === 0) {
+    return { binRow: null, invRow: null };
+  }
+
+  const binRow = binRes.rows[0];
+  const invRes = await client.query(
+    'SELECT bin_id, product_id, batch_id, quantity FROM inventory WHERE bin_id = $1 FOR UPDATE',
+    [binRow.id]
+  );
+
+  return {
+    binRow,
+    invRow: invRes.rowCount > 0 ? invRes.rows[0] : null
+  };
+}
+
+async function creditBinInventory(
+  client,
+  binId,
+  existingInv,
+  productId,
+  batchId,
+  newQtyBig
+) {
+  if (existingInv) {
+    const updated = await client.query(
+      `UPDATE inventory
+       SET quantity = $1, updated_at = NOW()
+       WHERE bin_id = $2
+       RETURNING quantity, updated_at`,
+      [newQtyBig.toString(), binId]
     );
+    return {
+      quantity: parseDbSafeInt(updated.rows[0].quantity),
+      updatedAt: updated.rows[0].updated_at.toISOString(),
+      empty: false
+    };
+  }
 
-    let newQuantity;
-    let updatedAt;
+  const inserted = await client.query(
+    `INSERT INTO inventory (bin_id, product_id, batch_id, quantity)
+     VALUES ($1, $2, $3, $4)
+     RETURNING quantity, updated_at`,
+    [binId, productId, batchId, newQtyBig.toString()]
+  );
+  return {
+    quantity: parseDbSafeInt(inserted.rows[0].quantity),
+    updatedAt: inserted.rows[0].updated_at.toISOString(),
+    empty: false
+  };
+}
 
-    if (invRes.rowCount > 0) {
-      const existing = invRes.rows[0];
+async function debitBinInventory(client, binId, remainingBig) {
+  // Empty bins store no inventory row so a new product/batch can be received next.
+  if (remainingBig === 0n) {
+    await client.query('DELETE FROM inventory WHERE bin_id = $1', [binId]);
+    return { quantity: 0, updatedAt: null, empty: true };
+  }
+
+  const updated = await client.query(
+    `UPDATE inventory
+     SET quantity = $1, updated_at = NOW()
+     WHERE bin_id = $2
+     RETURNING quantity, updated_at`,
+    [remainingBig.toString(), binId]
+  );
+  return {
+    quantity: parseDbSafeInt(updated.rows[0].quantity),
+    updatedAt: updated.rows[0].updated_at.toISOString(),
+    empty: false
+  };
+}
+
+function buildBinEventState(binCode, productId, batchId, state) {
+  return {
+    bin: binCode,
+    product_id: state.empty ? null : productId,
+    batch_id: state.empty ? null : batchId,
+    quantity: state.quantity,
+    empty: state.empty,
+    updated_at: state.updatedAt
+  };
+}
+
+/**
+ * Receive stock into a bin with idempotency and single-product/batch isolation.
+ */
+async function receiveInventory(validated, options = {}) {
+  return runIdempotentMutation(
+    validated,
+    options,
+    async ({ client, reject, accept }) => {
+      const { binRow, invRow } = await lockSingleBinAndInventory(
+        client,
+        validated.bin
+      );
+      if (!binRow) {
+        return reject({
+          statusCode: 404,
+          reasonCode: 'BIN_NOT_FOUND',
+          message: `Bin '${validated.bin}' does not exist`,
+          srcBin: null,
+          dstBin: validated.bin
+        });
+      }
+
       if (
-        existing.product_id !== validated.product_id ||
-        existing.batch_id !== validated.batch_id
+        invRow &&
+        (invRow.product_id !== validated.product_id ||
+          invRow.batch_id !== validated.batch_id)
       ) {
-        const res = await commitRejection(client, validated, {
+        return reject({
           statusCode: 409,
           reasonCode: 'BIN_BATCH_CONFLICT',
-          message: `Bin '${validated.bin}' already contains ${existing.product_id} / ${existing.batch_id}`,
+          message: `Bin '${validated.bin}' already contains ${invRow.product_id} / ${invRow.batch_id}`,
           srcBin: null,
           dstBin: validated.bin,
           extra: {
-            existing_product_id: existing.product_id,
-            existing_batch_id: existing.batch_id
+            existing_product_id: invRow.product_id,
+            existing_batch_id: invRow.batch_id
           }
         });
-        markEnded();
-        return res;
       }
 
-      const nextQtyBig = BigInt(existing.quantity) + BigInt(validated.quantity);
+      const nextQtyBig =
+        (invRow ? BigInt(invRow.quantity) : 0n) + BigInt(validated.quantity);
       if (nextQtyBig > MAX_SAFE_INT_BIG) {
-        const res = await commitRejection(client, validated, {
+        return reject({
           statusCode: 422,
           reasonCode: 'QUANTITY_OVERFLOW',
           message: 'Resulting bin quantity exceeds maximum safe integer',
           srcBin: null,
           dstBin: validated.bin
         });
-        markEnded();
-        return res;
       }
 
-      const updated = await client.query(
-        `UPDATE inventory
-         SET quantity = $1, updated_at = NOW()
-         WHERE bin_id = $2
-         RETURNING quantity, updated_at`,
-        [nextQtyBig.toString(), binRow.id]
+      const state = await creditBinInventory(
+        client,
+        binRow.id,
+        invRow,
+        validated.product_id,
+        validated.batch_id,
+        nextQtyBig
       );
-      newQuantity = parseDbSafeInt(updated.rows[0].quantity);
-      updatedAt = updated.rows[0].updated_at.toISOString();
-    } else {
-      const insertedInv = await client.query(
-        `INSERT INTO inventory (bin_id, product_id, batch_id, quantity)
-         VALUES ($1, $2, $3, $4)
-         RETURNING quantity, updated_at`,
-        [binRow.id, validated.product_id, validated.batch_id, validated.quantity]
-      );
-      newQuantity = parseDbSafeInt(insertedInv.rows[0].quantity);
-      updatedAt = insertedInv.rows[0].updated_at.toISOString();
+
+      return accept({
+        srcBin: null,
+        dstBin: validated.bin,
+        buildResponse: (recordedAt) => ({
+          body: {
+            transaction_id: validated.transaction_id,
+            operation: 'RECEIVE',
+            status: 'ACCEPTED',
+            bin: validated.bin,
+            product_id: validated.product_id,
+            batch_id: validated.batch_id,
+            quantity_changed: validated.quantity,
+            new_quantity: state.quantity,
+            operator_id: validated.operator_id,
+            ts: recordedAt
+          },
+          eventPayload: {
+            transaction_id: validated.transaction_id,
+            operation: 'RECEIVE',
+            product_id: validated.product_id,
+            batch_id: validated.batch_id,
+            quantity: validated.quantity,
+            operator_id: validated.operator_id,
+            ts: recordedAt,
+            bins: [
+              buildBinEventState(
+                validated.bin,
+                validated.product_id,
+                validated.batch_id,
+                state
+              )
+            ]
+          }
+        })
+      });
     }
-
-    const { recordedAt } = await insertLedgerRow(client, {
-      transaction_id: validated.transaction_id,
-      operation: 'RECEIVE',
-      status: 'ACCEPTED',
-      reason_code: null,
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      src_bin: null,
-      dst_bin: validated.bin,
-      quantity: validated.quantity,
-      operator_id: validated.operator_id,
-      order_id: null,
-      client_ts: validated.client_ts
-    });
-
-    const body = {
-      transaction_id: validated.transaction_id,
-      operation: 'RECEIVE',
-      status: 'ACCEPTED',
-      bin: validated.bin,
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      quantity_changed: validated.quantity,
-      new_quantity: newQuantity,
-      operator_id: validated.operator_id,
-      ts: recordedAt
-    };
-
-    const eventPayload = {
-      transaction_id: validated.transaction_id,
-      operation: 'RECEIVE',
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      quantity: validated.quantity,
-      operator_id: validated.operator_id,
-      ts: recordedAt,
-      bins: [
-        {
-          bin: validated.bin,
-          product_id: validated.product_id,
-          batch_id: validated.batch_id,
-          quantity: newQuantity,
-          empty: false,
-          updated_at: updatedAt
-        }
-      ]
-    };
-
-    await insertOutboxEvent(client, validated.transaction_id, eventPayload);
-    await finalizeIdempotency(client, validated.transaction_id, 201, body);
-
-    if (typeof options.beforeCommitHook === 'function') {
-      await options.beforeCommitHook(client);
-    }
-
-    await client.query('COMMIT');
-    markEnded();
-
-    return { statusCode: 201, body, replayed: false };
-  });
+  );
 }
 
+/**
+ * Pick stock from a bin safely under concurrency without ever allowing negative inventory.
+ */
 async function pickInventory(validated, options = {}) {
-  const pool = options.pool || defaultPool;
-
-  return withTransaction(pool, async (client, markEnded) => {
-    const reservation = await reserveOrReplayIdempotency(client, validated);
-    if (reservation.kind === 'CONFLICT') {
-      await client.query('ROLLBACK');
-      markEnded();
-      return { statusCode: reservation.statusCode, body: reservation.body, replayed: false };
-    }
-    if (reservation.kind === 'REPLAY') {
-      await client.query('ROLLBACK');
-      markEnded();
-      return { statusCode: reservation.statusCode, body: reservation.body, replayed: true };
-    }
-
-    const binRes = await client.query(
-      'SELECT id, code FROM bins WHERE code = $1 FOR UPDATE',
-      [validated.bin]
-    );
-
-    if (binRes.rowCount === 0) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 404,
-        reasonCode: 'BIN_NOT_FOUND',
-        message: `Bin '${validated.bin}' does not exist`,
-        srcBin: validated.bin,
-        dstBin: null
-      });
-      markEnded();
-      return res;
-    }
-
-    const binRow = binRes.rows[0];
-    const invRes = await client.query(
-      'SELECT bin_id, product_id, batch_id, quantity FROM inventory WHERE bin_id = $1 FOR UPDATE',
-      [binRow.id]
-    );
-
-    if (invRes.rowCount === 0) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 409,
-        reasonCode: 'INSUFFICIENT_STOCK',
-        message: `Bin '${validated.bin}' is empty; cannot pick ${validated.quantity}`,
-        srcBin: validated.bin,
-        dstBin: null,
-        extra: { available_quantity: 0, requested_quantity: validated.quantity }
-      });
-      markEnded();
-      return res;
-    }
-
-    const existing = invRes.rows[0];
-    if (
-      existing.product_id !== validated.product_id ||
-      existing.batch_id !== validated.batch_id
-    ) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 409,
-        reasonCode: 'BIN_BATCH_CONFLICT',
-        message: `Bin '${validated.bin}' contains ${existing.product_id} / ${existing.batch_id}, not ${validated.product_id} / ${validated.batch_id}`,
-        srcBin: validated.bin,
-        dstBin: null,
-        extra: {
-          existing_product_id: existing.product_id,
-          existing_batch_id: existing.batch_id
-        }
-      });
-      markEnded();
-      return res;
-    }
-
-    const currentQtyBig = BigInt(existing.quantity);
-    const reqQtyBig = BigInt(validated.quantity);
-    if (currentQtyBig < reqQtyBig) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 409,
-        reasonCode: 'INSUFFICIENT_STOCK',
-        message: `Insufficient stock in bin '${validated.bin}': available ${existing.quantity}, requested ${validated.quantity}`,
-        srcBin: validated.bin,
-        dstBin: null,
-        extra: {
-          available_quantity: parseDbSafeInt(existing.quantity),
-          requested_quantity: validated.quantity
-        }
-      });
-      markEnded();
-      return res;
-    }
-
-    const remainingBig = currentQtyBig - reqQtyBig;
-    let newQuantity = 0;
-    let updatedAt = null;
-    let empty = true;
-
-    if (remainingBig === 0n) {
-      await client.query('DELETE FROM inventory WHERE bin_id = $1', [binRow.id]);
-    } else {
-      const updated = await client.query(
-        `UPDATE inventory
-         SET quantity = $1, updated_at = NOW()
-         WHERE bin_id = $2
-         RETURNING quantity, updated_at`,
-        [remainingBig.toString(), binRow.id]
+  return runIdempotentMutation(
+    validated,
+    options,
+    async ({ client, reject, accept }) => {
+      const { binRow, invRow } = await lockSingleBinAndInventory(
+        client,
+        validated.bin
       );
-      newQuantity = parseDbSafeInt(updated.rows[0].quantity);
-      updatedAt = updated.rows[0].updated_at.toISOString();
-      empty = false;
+      if (!binRow) {
+        return reject({
+          statusCode: 404,
+          reasonCode: 'BIN_NOT_FOUND',
+          message: `Bin '${validated.bin}' does not exist`,
+          srcBin: validated.bin,
+          dstBin: null
+        });
+      }
+
+      if (!invRow) {
+        return reject({
+          statusCode: 409,
+          reasonCode: 'INSUFFICIENT_STOCK',
+          message: `Bin '${validated.bin}' is empty; cannot pick ${validated.quantity}`,
+          srcBin: validated.bin,
+          dstBin: null,
+          extra: {
+            available_quantity: 0,
+            requested_quantity: validated.quantity
+          }
+        });
+      }
+
+      if (
+        invRow.product_id !== validated.product_id ||
+        invRow.batch_id !== validated.batch_id
+      ) {
+        return reject({
+          statusCode: 409,
+          reasonCode: 'BIN_BATCH_CONFLICT',
+          message: `Bin '${validated.bin}' contains ${invRow.product_id} / ${invRow.batch_id}, not ${validated.product_id} / ${validated.batch_id}`,
+          srcBin: validated.bin,
+          dstBin: null,
+          extra: {
+            existing_product_id: invRow.product_id,
+            existing_batch_id: invRow.batch_id
+          }
+        });
+      }
+
+      const currentQtyBig = BigInt(invRow.quantity);
+      const reqQtyBig = BigInt(validated.quantity);
+      if (currentQtyBig < reqQtyBig) {
+        return reject({
+          statusCode: 409,
+          reasonCode: 'INSUFFICIENT_STOCK',
+          message: `Insufficient stock in bin '${validated.bin}': available ${invRow.quantity}, requested ${validated.quantity}`,
+          srcBin: validated.bin,
+          dstBin: null,
+          extra: {
+            available_quantity: parseDbSafeInt(invRow.quantity),
+            requested_quantity: validated.quantity
+          }
+        });
+      }
+
+      const state = await debitBinInventory(
+        client,
+        binRow.id,
+        currentQtyBig - reqQtyBig
+      );
+
+      return accept({
+        srcBin: validated.bin,
+        dstBin: null,
+        buildResponse: (recordedAt) => ({
+          body: {
+            transaction_id: validated.transaction_id,
+            operation: 'PICK',
+            status: 'ACCEPTED',
+            bin: validated.bin,
+            product_id: validated.product_id,
+            batch_id: validated.batch_id,
+            quantity_changed: validated.quantity,
+            new_quantity: state.quantity,
+            operator_id: validated.operator_id,
+            order_id: validated.order_id,
+            ts: recordedAt
+          },
+          eventPayload: {
+            transaction_id: validated.transaction_id,
+            operation: 'PICK',
+            product_id: validated.product_id,
+            batch_id: validated.batch_id,
+            quantity: validated.quantity,
+            operator_id: validated.operator_id,
+            order_id: validated.order_id,
+            ts: recordedAt,
+            bins: [
+              buildBinEventState(
+                validated.bin,
+                validated.product_id,
+                validated.batch_id,
+                state
+              )
+            ]
+          }
+        })
+      });
     }
-
-    const { recordedAt } = await insertLedgerRow(client, {
-      transaction_id: validated.transaction_id,
-      operation: 'PICK',
-      status: 'ACCEPTED',
-      reason_code: null,
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      src_bin: validated.bin,
-      dst_bin: null,
-      quantity: validated.quantity,
-      operator_id: validated.operator_id,
-      order_id: validated.order_id,
-      client_ts: validated.client_ts
-    });
-
-    const body = {
-      transaction_id: validated.transaction_id,
-      operation: 'PICK',
-      status: 'ACCEPTED',
-      bin: validated.bin,
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      quantity_changed: validated.quantity,
-      new_quantity: newQuantity,
-      operator_id: validated.operator_id,
-      order_id: validated.order_id,
-      ts: recordedAt
-    };
-
-    const eventPayload = {
-      transaction_id: validated.transaction_id,
-      operation: 'PICK',
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      quantity: validated.quantity,
-      operator_id: validated.operator_id,
-      order_id: validated.order_id,
-      ts: recordedAt,
-      bins: [
-        {
-          bin: validated.bin,
-          product_id: empty ? null : validated.product_id,
-          batch_id: empty ? null : validated.batch_id,
-          quantity: newQuantity,
-          empty,
-          updated_at: updatedAt
-        }
-      ]
-    };
-
-    await insertOutboxEvent(client, validated.transaction_id, eventPayload);
-    await finalizeIdempotency(client, validated.transaction_id, 201, body);
-
-    if (typeof options.beforeCommitHook === 'function') {
-      await options.beforeCommitHook(client);
-    }
-
-    await client.query('COMMIT');
-    markEnded();
-
-    return { statusCode: 201, body, replayed: false };
-  });
+  );
 }
 
+/**
+ * Atomically move stock between two distinct bins using deterministic ascending ID lock ordering.
+ */
 async function moveInventory(validated, options = {}) {
-  const pool = options.pool || defaultPool;
+  return runIdempotentMutation(
+    validated,
+    options,
+    async ({ client, reject, accept }) => {
+      if (validated.from_bin === validated.to_bin) {
+        return reject({
+          statusCode: 422,
+          reasonCode: 'SAME_BIN_MOVE',
+          message: `Source and destination bin cannot be the same ('${validated.from_bin}')`,
+          srcBin: validated.from_bin,
+          dstBin: validated.to_bin
+        });
+      }
 
-  return withTransaction(pool, async (client, markEnded) => {
-    const reservation = await reserveOrReplayIdempotency(client, validated);
-    if (reservation.kind === 'CONFLICT') {
-      await client.query('ROLLBACK');
-      markEnded();
-      return { statusCode: reservation.statusCode, body: reservation.body, replayed: false };
-    }
-    if (reservation.kind === 'REPLAY') {
-      await client.query('ROLLBACK');
-      markEnded();
-      return { statusCode: reservation.statusCode, body: reservation.body, replayed: true };
-    }
-
-    if (validated.from_bin === validated.to_bin) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 422,
-        reasonCode: 'SAME_BIN_MOVE',
-        message: `Source and destination bin cannot be the same ('${validated.from_bin}')`,
-        srcBin: validated.from_bin,
-        dstBin: validated.to_bin
-      });
-      markEnded();
-      return res;
-    }
-
-    // Lock both parent bin rows in ascending id order to prevent opposing-move deadlocks.
-    const binsRes = await client.query(
-      `SELECT id, code
-       FROM bins
-       WHERE code = ANY($1::text[])
-       ORDER BY id ASC
-       FOR UPDATE`,
-      [[validated.from_bin, validated.to_bin]]
-    );
-
-    const binByCode = new Map(binsRes.rows.map((r) => [r.code, r]));
-    const fromBinRow = binByCode.get(validated.from_bin);
-    const toBinRow = binByCode.get(validated.to_bin);
-
-    if (!fromBinRow || !toBinRow) {
-      const missing = [];
-      if (!fromBinRow) missing.push(validated.from_bin);
-      if (!toBinRow) missing.push(validated.to_bin);
-      const res = await commitRejection(client, validated, {
-        statusCode: 404,
-        reasonCode: 'BIN_NOT_FOUND',
-        message: `Unknown bin(s): ${missing.join(', ')}`,
-        srcBin: validated.from_bin,
-        dstBin: validated.to_bin,
-        extra: { missing_bins: missing }
-      });
-      markEnded();
-      return res;
-    }
-
-    const invRes = await client.query(
-      `SELECT bin_id, product_id, batch_id, quantity
-       FROM inventory
-       WHERE bin_id = ANY($1::bigint[])
-       ORDER BY bin_id ASC
-       FOR UPDATE`,
-      [[fromBinRow.id, toBinRow.id]]
-    );
-
-    const invByBinId = new Map(invRes.rows.map((r) => [String(r.bin_id), r]));
-    const srcInv = invByBinId.get(String(fromBinRow.id));
-    const dstInv = invByBinId.get(String(toBinRow.id));
-
-    if (!srcInv) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 409,
-        reasonCode: 'INSUFFICIENT_STOCK',
-        message: `Source bin '${validated.from_bin}' is empty`,
-        srcBin: validated.from_bin,
-        dstBin: validated.to_bin,
-        extra: { available_quantity: 0, requested_quantity: validated.quantity }
-      });
-      markEnded();
-      return res;
-    }
-
-    if (
-      srcInv.product_id !== validated.product_id ||
-      srcInv.batch_id !== validated.batch_id
-    ) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 409,
-        reasonCode: 'BIN_BATCH_CONFLICT',
-        message: `Source bin '${validated.from_bin}' contains ${srcInv.product_id} / ${srcInv.batch_id}`,
-        srcBin: validated.from_bin,
-        dstBin: validated.to_bin,
-        extra: {
-          conflict_bin: validated.from_bin,
-          existing_product_id: srcInv.product_id,
-          existing_batch_id: srcInv.batch_id
-        }
-      });
-      markEnded();
-      return res;
-    }
-
-    const srcQtyBig = BigInt(srcInv.quantity);
-    const reqQtyBig = BigInt(validated.quantity);
-    if (srcQtyBig < reqQtyBig) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 409,
-        reasonCode: 'INSUFFICIENT_STOCK',
-        message: `Insufficient stock in source bin '${validated.from_bin}': available ${srcInv.quantity}, requested ${validated.quantity}`,
-        srcBin: validated.from_bin,
-        dstBin: validated.to_bin,
-        extra: {
-          available_quantity: parseDbSafeInt(srcInv.quantity),
-          requested_quantity: validated.quantity
-        }
-      });
-      markEnded();
-      return res;
-    }
-
-    if (
-      dstInv &&
-      (dstInv.product_id !== validated.product_id ||
-        dstInv.batch_id !== validated.batch_id)
-    ) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 409,
-        reasonCode: 'BIN_BATCH_CONFLICT',
-        message: `Destination bin '${validated.to_bin}' already contains ${dstInv.product_id} / ${dstInv.batch_id}`,
-        srcBin: validated.from_bin,
-        dstBin: validated.to_bin,
-        extra: {
-          conflict_bin: validated.to_bin,
-          existing_product_id: dstInv.product_id,
-          existing_batch_id: dstInv.batch_id
-        }
-      });
-      markEnded();
-      return res;
-    }
-
-    const dstNewQtyBig = (dstInv ? BigInt(dstInv.quantity) : 0n) + reqQtyBig;
-    if (dstNewQtyBig > MAX_SAFE_INT_BIG) {
-      const res = await commitRejection(client, validated, {
-        statusCode: 422,
-        reasonCode: 'QUANTITY_OVERFLOW',
-        message: 'Destination bin quantity exceeds maximum safe integer',
-        srcBin: validated.from_bin,
-        dstBin: validated.to_bin
-      });
-      markEnded();
-      return res;
-    }
-
-    // Debit source bin
-    const srcRemainingBig = srcQtyBig - reqQtyBig;
-    let srcNewQty = 0;
-    let srcUpdatedAt = null;
-    let srcEmpty = true;
-
-    if (srcRemainingBig === 0n) {
-      await client.query('DELETE FROM inventory WHERE bin_id = $1', [fromBinRow.id]);
-    } else {
-      const srcUpdated = await client.query(
-        `UPDATE inventory
-         SET quantity = $1, updated_at = NOW()
-         WHERE bin_id = $2
-         RETURNING quantity, updated_at`,
-        [srcRemainingBig.toString(), fromBinRow.id]
+      // Lock both parent bin rows in ascending id order to prevent opposing-move deadlocks.
+      const binsRes = await client.query(
+        `SELECT id, code
+         FROM bins
+         WHERE code = ANY($1::text[])
+         ORDER BY id ASC
+         FOR UPDATE`,
+        [[validated.from_bin, validated.to_bin]]
       );
-      srcNewQty = parseDbSafeInt(srcUpdated.rows[0].quantity);
-      srcUpdatedAt = srcUpdated.rows[0].updated_at.toISOString();
-      srcEmpty = false;
-    }
 
-    // Credit destination bin
-    let dstNewQty;
-    let dstUpdatedAt;
+      const binByCode = new Map(binsRes.rows.map((r) => [r.code, r]));
+      const fromBinRow = binByCode.get(validated.from_bin);
+      const toBinRow = binByCode.get(validated.to_bin);
 
-    if (dstInv) {
-      const dstUpdated = await client.query(
-        `UPDATE inventory
-         SET quantity = $1, updated_at = NOW()
-         WHERE bin_id = $2
-         RETURNING quantity, updated_at`,
-        [dstNewQtyBig.toString(), toBinRow.id]
+      if (!fromBinRow || !toBinRow) {
+        const missing = [];
+        if (!fromBinRow) missing.push(validated.from_bin);
+        if (!toBinRow) missing.push(validated.to_bin);
+        return reject({
+          statusCode: 404,
+          reasonCode: 'BIN_NOT_FOUND',
+          message: `Unknown bin(s): ${missing.join(', ')}`,
+          srcBin: validated.from_bin,
+          dstBin: validated.to_bin,
+          extra: { missing_bins: missing }
+        });
+      }
+
+      const invRes = await client.query(
+        `SELECT bin_id, product_id, batch_id, quantity
+         FROM inventory
+         WHERE bin_id = ANY($1::bigint[])
+         ORDER BY bin_id ASC
+         FOR UPDATE`,
+        [[fromBinRow.id, toBinRow.id]]
       );
-      dstNewQty = parseDbSafeInt(dstUpdated.rows[0].quantity);
-      dstUpdatedAt = dstUpdated.rows[0].updated_at.toISOString();
-    } else {
-      const dstInserted = await client.query(
-        `INSERT INTO inventory (bin_id, product_id, batch_id, quantity)
-         VALUES ($1, $2, $3, $4)
-         RETURNING quantity, updated_at`,
-        [toBinRow.id, validated.product_id, validated.batch_id, validated.quantity]
+
+      const invByBinId = new Map(
+        invRes.rows.map((r) => [String(r.bin_id), r])
       );
-      dstNewQty = parseDbSafeInt(dstInserted.rows[0].quantity);
-      dstUpdatedAt = dstInserted.rows[0].updated_at.toISOString();
+      const srcInv = invByBinId.get(String(fromBinRow.id));
+      const dstInv = invByBinId.get(String(toBinRow.id));
+
+      if (!srcInv) {
+        return reject({
+          statusCode: 409,
+          reasonCode: 'INSUFFICIENT_STOCK',
+          message: `Source bin '${validated.from_bin}' is empty`,
+          srcBin: validated.from_bin,
+          dstBin: validated.to_bin,
+          extra: {
+            available_quantity: 0,
+            requested_quantity: validated.quantity
+          }
+        });
+      }
+
+      if (
+        srcInv.product_id !== validated.product_id ||
+        srcInv.batch_id !== validated.batch_id
+      ) {
+        return reject({
+          statusCode: 409,
+          reasonCode: 'BIN_BATCH_CONFLICT',
+          message: `Source bin '${validated.from_bin}' contains ${srcInv.product_id} / ${srcInv.batch_id}`,
+          srcBin: validated.from_bin,
+          dstBin: validated.to_bin,
+          extra: {
+            conflict_bin: validated.from_bin,
+            existing_product_id: srcInv.product_id,
+            existing_batch_id: srcInv.batch_id
+          }
+        });
+      }
+
+      const srcQtyBig = BigInt(srcInv.quantity);
+      const reqQtyBig = BigInt(validated.quantity);
+      if (srcQtyBig < reqQtyBig) {
+        return reject({
+          statusCode: 409,
+          reasonCode: 'INSUFFICIENT_STOCK',
+          message: `Insufficient stock in source bin '${validated.from_bin}': available ${srcInv.quantity}, requested ${validated.quantity}`,
+          srcBin: validated.from_bin,
+          dstBin: validated.to_bin,
+          extra: {
+            available_quantity: parseDbSafeInt(srcInv.quantity),
+            requested_quantity: validated.quantity
+          }
+        });
+      }
+
+      if (
+        dstInv &&
+        (dstInv.product_id !== validated.product_id ||
+          dstInv.batch_id !== validated.batch_id)
+      ) {
+        return reject({
+          statusCode: 409,
+          reasonCode: 'BIN_BATCH_CONFLICT',
+          message: `Destination bin '${validated.to_bin}' already contains ${dstInv.product_id} / ${dstInv.batch_id}`,
+          srcBin: validated.from_bin,
+          dstBin: validated.to_bin,
+          extra: {
+            conflict_bin: validated.to_bin,
+            existing_product_id: dstInv.product_id,
+            existing_batch_id: dstInv.batch_id
+          }
+        });
+      }
+
+      const dstNewQtyBig = (dstInv ? BigInt(dstInv.quantity) : 0n) + reqQtyBig;
+      if (dstNewQtyBig > MAX_SAFE_INT_BIG) {
+        return reject({
+          statusCode: 422,
+          reasonCode: 'QUANTITY_OVERFLOW',
+          message: 'Destination bin quantity exceeds maximum safe integer',
+          srcBin: validated.from_bin,
+          dstBin: validated.to_bin
+        });
+      }
+
+      const srcState = await debitBinInventory(
+        client,
+        fromBinRow.id,
+        srcQtyBig - reqQtyBig
+      );
+      const dstState = await creditBinInventory(
+        client,
+        toBinRow.id,
+        dstInv,
+        validated.product_id,
+        validated.batch_id,
+        dstNewQtyBig
+      );
+
+      return accept({
+        srcBin: validated.from_bin,
+        dstBin: validated.to_bin,
+        buildResponse: (recordedAt) => ({
+          body: {
+            transaction_id: validated.transaction_id,
+            operation: 'MOVE',
+            status: 'ACCEPTED',
+            from_bin: validated.from_bin,
+            to_bin: validated.to_bin,
+            product_id: validated.product_id,
+            batch_id: validated.batch_id,
+            quantity_changed: validated.quantity,
+            from_bin_quantity: srcState.quantity,
+            to_bin_quantity: dstState.quantity,
+            operator_id: validated.operator_id,
+            ts: recordedAt
+          },
+          eventPayload: {
+            transaction_id: validated.transaction_id,
+            operation: 'MOVE',
+            product_id: validated.product_id,
+            batch_id: validated.batch_id,
+            quantity: validated.quantity,
+            operator_id: validated.operator_id,
+            ts: recordedAt,
+            bins: [
+              buildBinEventState(
+                validated.from_bin,
+                validated.product_id,
+                validated.batch_id,
+                srcState
+              ),
+              buildBinEventState(
+                validated.to_bin,
+                validated.product_id,
+                validated.batch_id,
+                dstState
+              )
+            ]
+          }
+        })
+      });
     }
-
-    const { recordedAt } = await insertLedgerRow(client, {
-      transaction_id: validated.transaction_id,
-      operation: 'MOVE',
-      status: 'ACCEPTED',
-      reason_code: null,
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      src_bin: validated.from_bin,
-      dst_bin: validated.to_bin,
-      quantity: validated.quantity,
-      operator_id: validated.operator_id,
-      order_id: null,
-      client_ts: validated.client_ts
-    });
-
-    const body = {
-      transaction_id: validated.transaction_id,
-      operation: 'MOVE',
-      status: 'ACCEPTED',
-      from_bin: validated.from_bin,
-      to_bin: validated.to_bin,
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      quantity_changed: validated.quantity,
-      from_bin_quantity: srcNewQty,
-      to_bin_quantity: dstNewQty,
-      operator_id: validated.operator_id,
-      ts: recordedAt
-    };
-
-    const eventPayload = {
-      transaction_id: validated.transaction_id,
-      operation: 'MOVE',
-      product_id: validated.product_id,
-      batch_id: validated.batch_id,
-      quantity: validated.quantity,
-      operator_id: validated.operator_id,
-      ts: recordedAt,
-      bins: [
-        {
-          bin: validated.from_bin,
-          product_id: srcEmpty ? null : validated.product_id,
-          batch_id: srcEmpty ? null : validated.batch_id,
-          quantity: srcNewQty,
-          empty: srcEmpty,
-          updated_at: srcUpdatedAt
-        },
-        {
-          bin: validated.to_bin,
-          product_id: validated.product_id,
-          batch_id: validated.batch_id,
-          quantity: dstNewQty,
-          empty: false,
-          updated_at: dstUpdatedAt
-        }
-      ]
-    };
-
-    await insertOutboxEvent(client, validated.transaction_id, eventPayload);
-    await finalizeIdempotency(client, validated.transaction_id, 201, body);
-
-    if (typeof options.beforeCommitHook === 'function') {
-      await options.beforeCommitHook(client);
-    }
-
-    await client.query('COMMIT');
-    markEnded();
-
-    return { statusCode: 201, body, replayed: false };
-  });
+  );
 }
 
 /**
